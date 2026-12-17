@@ -10,7 +10,7 @@
 [![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
 [![React](https://img.shields.io/badge/React_19-61DAFB?logo=react&logoColor=black)](https://react.dev)
 [![AWS](https://img.shields.io/badge/AWS_EC2-FF9900?logo=amazonec2&logoColor=white)](https://aws.amazon.com/ec2)
-[![Gemini](https://img.shields.io/badge/Gemini_2.5_Flash-4285F4?logo=google&logoColor=white)](https://ai.google.dev)
+[![Gemini](https://img.shields.io/badge/Gemini-4285F4?logo=google&logoColor=white)](https://ai.google.dev)
 
 </div>
 
@@ -99,7 +99,7 @@ in `deploy/` runs it.
 the job description and, if a Tavily key is set, a web search for the company. The browser records video and per-question transcripts and
 uploads them. The upload starts an evaluation, which then:
 
-1. transcribes the video with Gemini and analyses body language (eye contact, posture, engagement);
+1. transcribes the recording's audio track with Gemini and analyses the video for body language (eye contact, posture, engagement);
 2. computes duration, words per minute and filler words in plain code;
 3. scores each answer with an LLM that sees your resume and the job description;
 4. combines the scores with fixed weights in Python, then asks the LLM only to write the summary and plan.
@@ -116,7 +116,7 @@ HttpOnly cookie and rotates on every refresh. Interview endpoints return 404 for
 |---|---|
 | Frontend | React 19, TypeScript, Vite, Tailwind, Framer Motion. Browser MediaRecorder and Web Speech API |
 | Backend | FastAPI, SQLAlchemy, Postgres, slowapi, Prometheus client; optional arq + Redis worker |
-| AI | Gemini 2.5 Flash for questions, transcription, vision and scoring; DeepSeek as a text fallback |
+| AI | Gemini (`GEMINI_MODEL`, default `gemini-3.5-flash-lite`) for questions, transcription, vision and scoring; DeepSeek as a text fallback |
 | Infra | AWS EC2, Docker, nginx, Let's Encrypt. Optional k3s, Helm and Terraform setup, not in use (see Deployment) |
 | Storage | Supabase Postgres, AWS S3 for videos |
 | CI/CD | GitHub Actions: tests, Docker image to GHCR, deploy to EC2 over SSH with automatic rollback |
@@ -130,7 +130,9 @@ health check fails (`.github/workflows/deploy.yml`). `aws/setup-https.sh` sets u
 
 The repo also contains a Kubernetes setup (k3s on an Oracle Cloud Always Free VM, Helm chart, Terraform, monitoring).
 It is **not what production runs today**. It is documented in [docs/deployment.md](docs/deployment.md).
-`inference/` is a standalone Modal app serving Qwen3-8B and faster-whisper; the backend does not call it yet.
+`inference/` holds a Modal app serving Qwen3-8B and faster-whisper, plus a one-command benchmark (`inference/bench/`).
+The backend can route text calls to it (`MODAL_LLM_URL`), but production leaves it off and uses Gemini only.
+The AI infrastructure audit, roadmap and decisions are in [docs/ai-infra/](docs/ai-infra/).
 
 ## Privacy
 
@@ -155,7 +157,7 @@ backend/
 frontend/src/           pages, components, auth context, api client
 nginx/  aws/            nginx config, HTTPS setup script (production, EC2)
 deploy/  infra/         Helm chart, k3s and monitoring config, Terraform (not in production)
-inference/              Modal app for self-hosted models (not wired in)
+inference/              Modal app for self-hosted models (off in production), benchmark, experiments
 docs/deployment.md      runbook for the k3s setup
 ```
 
