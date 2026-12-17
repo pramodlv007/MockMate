@@ -16,7 +16,7 @@ from common.metrics import EVAL_JOB_DURATION, EVAL_JOBS
 
 REDIS_URL = os.getenv("REDIS_URL")
 MAX_TRIES = 3
-JOB_TIMEOUT = 900  # arq's default 300s is shorter than a slow Gemini video pass
+JOB_TIMEOUT = 900  # must stay above main.EVAL_TIMEOUT_S; arq's default 300s is shorter than a slow Gemini video pass
 _pool = None
 
 
@@ -32,14 +32,14 @@ async def enqueue(payload: dict) -> bool:
 
 async def evaluate_interview(ctx, payload: dict):
     """One attempt. Failures retry with backoff (20s, 40s); the last failure marks the interview "error"."""
-    from .main import EvaluateRequest, _evaluate, _patch_interview  # lazy: main imports this module
+    from .main import EVAL_TIMEOUT_S, EvaluateRequest, _evaluate, _patch_interview  # lazy: main imports this module
 
     req = EvaluateRequest(**payload)
     start = perf_counter()
     try:
         # Our own timeout, shorter than arq's: arq's cancels the job without retrying, which would
         # leave the interview on "evaluating" forever; ours lands in the retry/error path below.
-        await asyncio.wait_for(_evaluate(req), timeout=JOB_TIMEOUT - 60)
+        await asyncio.wait_for(_evaluate(req), timeout=EVAL_TIMEOUT_S)
         EVAL_JOBS.labels("success").inc()
     except Exception as e:
         if ctx["job_try"] < MAX_TRIES:
@@ -67,8 +67,7 @@ class WorkerSettings:
     redis_settings = _redis_settings
     on_startup = _startup
     max_tries = MAX_TRIES
-    # shortcut: 1 job at a time because _evaluate's LLM calls block the event loop, so a 2nd job wouldn't
-    # actually run in parallel; raise this once those calls move to threads/async (Phase 3).
+    # _evaluate runs its blocking stages in threads, so jobs can overlap; each one holds a video + ffmpeg in memory.
     max_jobs = int(os.getenv("EVAL_MAX_JOBS", "1"))
     job_timeout = JOB_TIMEOUT
     keep_result = 0  # don't keep results, so a later re-upload of the same interview can be evaluated again

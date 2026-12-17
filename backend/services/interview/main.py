@@ -15,7 +15,7 @@ from common.metrics import INTERVIEWS_CREATED
 from . import models
 from .schemas import InterviewSessionOut, EvaluationPatch
 from pathlib import Path
-import httpx, uuid, os, traceback, json, math
+import asyncio, httpx, uuid, os, shutil, traceback, json, math
 from datetime import datetime, timedelta
 from typing import Optional
 from dotenv import load_dotenv
@@ -39,6 +39,8 @@ if S3_BUCKET:
 # creation triggers question generation.
 UPLOAD_RATE_LIMIT        = os.getenv("UPLOAD_RATE_LIMIT", "3/hour")
 MAX_INTERVIEWS_PER_DAY   = int(os.getenv("MAX_INTERVIEWS_PER_DAY", "10"))
+# Ceiling for the whole site, because anyone can sign up: bounds the daily Gemini bill.
+MAX_INTERVIEWS_PER_DAY_TOTAL = int(os.getenv("MAX_INTERVIEWS_PER_DAY_TOTAL", "25"))
 # With REDIS_URL the counters live in Redis, so limits hold across all API replicas (HPA runs 1–3).
 limiter = Limiter(key_func=user_or_ip_key, storage_uri=os.getenv("REDIS_URL") or "memory://")
 
@@ -48,11 +50,9 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
-    tb = traceback.format_exc()
-    return JSONResponse(
-        status_code=500,
-        content={"error": str(exc), "type": type(exc).__name__, "traceback": tb}
-    )
+    # details go to the server log only: error text can contain SQL, file paths or the user's own data
+    traceback.print_exception(type(exc), exc, exc.__traceback__)
+    return JSONResponse(status_code=500, content={"detail": "Something went wrong on our side. Please try again."})
 
 @app.get("/health")
 def health():
@@ -112,12 +112,13 @@ async def create_interview(
     except ValueError:
         raise HTTPException(400, "Invalid user_id format")
 
-    created_today = db.query(models.InterviewSession).filter(
-        models.InterviewSession.user_id == user_uuid,
-        models.InterviewSession.created_at >= datetime.utcnow() - timedelta(days=1),
-    ).count()
+    recent = db.query(models.InterviewSession).filter(
+        models.InterviewSession.created_at >= datetime.utcnow() - timedelta(days=1))
+    created_today = recent.filter(models.InterviewSession.user_id == user_uuid).count()
     if created_today >= MAX_INTERVIEWS_PER_DAY:
         raise HTTPException(429, f"Daily limit reached: {MAX_INTERVIEWS_PER_DAY} interviews per 24 hours.")
+    if recent.count() >= MAX_INTERVIEWS_PER_DAY_TOTAL:
+        raise HTTPException(429, "MockMate has reached its free daily limit. Please try again tomorrow.")
 
     # Build session record
     session = models.InterviewSession(
@@ -271,26 +272,22 @@ async def upload_video(
 
     ext = file.filename.rsplit(".", 1)[-1] if "." in file.filename else "webm"
     filename = f"{interview_id}.{ext}"
-    contents = await file.read()
 
     if s3_client and S3_BUCKET:
-        # Upload to S3 — works across any number of instances
+        # Upload to S3 — works across any number of instances. Streamed from the spooled temp file in a thread:
+        # reading it whole would hold the event loop and up to 500 MB on a 1 GB server.
         s3_key = f"videos/{filename}"
-        s3_client.put_object(
-            Bucket=S3_BUCKET,
-            Key=s3_key,
-            Body=contents,
-            ContentType="video/webm",
-        )
+        await asyncio.to_thread(s3_client.upload_fileobj, file.file, S3_BUCKET, s3_key,
+                                ExtraArgs={"ContentType": "video/webm"})
         video_storage_path = f"s3://{S3_BUCKET}/{s3_key}"
-        print(f"[Interview] Video uploaded to S3: {video_storage_path} ({len(contents):,} bytes)")
+        print(f"[Interview] Video uploaded to S3: {video_storage_path} ({file.size or 0:,} bytes)")
     else:
         # Local fallback (dev / no S3 configured)
         file_path = UPLOAD_DIR / filename
         with open(file_path, "wb") as f:
-            f.write(contents)
+            await asyncio.to_thread(shutil.copyfileobj, file.file, f)
         video_storage_path = str(file_path)
-        print(f"[Interview] Video saved locally: {video_storage_path} ({len(contents):,} bytes)")
+        print(f"[Interview] Video saved locally: {video_storage_path} ({file.size or 0:,} bytes)")
 
     session.video_storage_path = video_storage_path
     session.status = "completed"
@@ -354,7 +351,7 @@ async def upload_video(
     return {
         "message": "Video uploaded, evaluation started" if session.status == "evaluating" else "Video uploaded, evaluation could not start",
         "interview_id": interview_id,
-        "size_bytes": len(contents),
+        "size_bytes": file.size or 0,
         "status": session.status,
     }
 

@@ -2,13 +2,15 @@
 
   python inference/checks.py <llm_url> <whisper_url> [audio_file]
 
-Reads the bearer token from ~/.mockmate_inference_token and writes every measurement, with the config that
+Reads the bearer token from ~/.mockmate_inference_token and the Modal proxy token from MODAL_PROXY_KEY /
+MODAL_PROXY_SECRET, and writes every measurement, with the config that
 produced it, to docs/benchmarks/phase3-day1.json.
   (a) thinking is off: no <think> block or reasoning field, and N/N structured-JSON replies parse
   (b) the no-op LoRA (`probe-noop`, B=0) loads on the FP8 weights and matches the base output at temperature 0
   plus: auth is enforced, LLM cold start, per-call latency, Whisper cold start / processing time / word timestamps
 """
 import json
+import os
 import statistics
 import sys
 import time
@@ -19,6 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 N_JSON_CALLS = 50
+PROXY = {"Modal-Key": os.environ.get("MODAL_PROXY_KEY", ""), "Modal-Secret": os.environ.get("MODAL_PROXY_SECRET", "")}
 TOKEN = (Path.home() / ".mockmate_inference_token").read_text().strip()
 
 EVAL_SCHEMA = {
@@ -48,7 +51,7 @@ SAMPLES = [
 
 def call(url, body=None, headers=None, timeout=900, method=None):
     data = json.dumps(body).encode() if isinstance(body, dict) else body
-    h = {"Content-Type": "application/json", **(headers or {})}
+    h = {"Content-Type": "application/json", **PROXY, **(headers or {})}
     req = urllib.request.Request(url, data=data, headers=h, method=method or ("POST" if data else "GET"))
     t0 = time.monotonic()
     try:

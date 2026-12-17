@@ -53,7 +53,7 @@ def test_full_pipeline_without_llm_produces_a_result(monkeypatch):
     patched = []
     async def fake_patch(iid, body): patched.append(body)
     monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
-    monkeypatch.setattr(eval_main, "gemini_model", None)
+    monkeypatch.setattr(eval_main.gemini, "client", None)
     monkeypatch.setattr(eval_main.llm_router, "MODAL_LLM_URL", "")  # self-hosted LLM off: no LLM at all
     monkeypatch.setattr(eval_main, "_ensure_local", lambda p: p)
     monkeypatch.setattr(eval_main, "_transcribe", lambda p: "")
@@ -157,3 +157,98 @@ def test_start_evaluation_enqueues_when_redis_configured(monkeypatch):
     body = {"interview_id": "abc", "video_path": "s3://b/v.webm", "company": "Acme", "job_description": "jd"}
     r = TestClient(eval_main.app).post("/evaluation/start", json=body, headers={"X-Internal-Token": "test-internal-token"})
     assert r.status_code == 200 and queued == ["abc"]
+
+
+# ── Event loop, timeouts, parallel grading ───────────────────────────────────
+def _stub_pipeline(monkeypatch, transcribe=lambda p: "I led a billing migration to Kubernetes with zero downtime."):
+    import httpx
+    async def no_transcripts(self, url, **kw): raise httpx.ConnectError("no interview service in tests")
+    patched = []
+    async def fake_patch(iid, body): patched.append(body)
+    monkeypatch.setattr(httpx.AsyncClient, "get", no_transcripts)
+    monkeypatch.setattr(eval_main.llm_router, "MODAL_LLM_URL", "")
+    monkeypatch.setattr(eval_main.gemini, "client", None)
+    monkeypatch.setattr(eval_main, "_extract_audio", lambda p: None)
+    monkeypatch.setattr(eval_main, "_transcribe", transcribe)
+    monkeypatch.setattr(eval_main, "_analyze_frames", lambda p: {})
+    monkeypatch.setattr(eval_main, "_video_duration", lambda p: 60.0)
+    monkeypatch.setattr(eval_main, "_patch_interview", fake_patch)
+    req = eval_main.EvaluateRequest(interview_id="abc", video_path="x.webm", company="Acme", job_description="jd",
+                                    questions=[f"Q{i}" for i in range(5)], question_ids=[str(i) for i in range(5)])
+    return req, patched
+
+
+def test_slow_stage_does_not_block_the_event_loop(monkeypatch):
+    import time
+    req, patched = _stub_pipeline(monkeypatch, lambda p: time.sleep(1) or "I led a billing migration to Kubernetes.")
+
+    async def run():
+        gaps, last = [], time.monotonic()
+        async def heartbeat():
+            nonlocal last
+            while True:
+                await asyncio.sleep(0.02)
+                now = time.monotonic()
+                gaps.append(now - last)
+                last = now
+        hb = asyncio.create_task(heartbeat())
+        await eval_main._evaluate(req)
+        hb.cancel()
+        return max(gaps)
+
+    assert asyncio.run(run()) < 0.5   # the stage itself blocks for 1 s
+    assert patched[0]["status"] == "evaluated"
+
+
+def test_hung_stage_times_out_and_marks_error(monkeypatch):
+    import time
+    req, patched = _stub_pipeline(monkeypatch, lambda p: time.sleep(1) or "")
+    monkeypatch.setattr(eval_main, "EVAL_TIMEOUT_S", 0.2)
+    asyncio.run(eval_main._run_evaluation(req))
+    assert patched == [{"status": "error"}]
+
+
+def test_questions_are_graded_in_parallel_and_in_order(monkeypatch):
+    import threading
+    req, patched = _stub_pipeline(monkeypatch)
+    together = threading.Barrier(5, timeout=5)   # passes only if all five are in flight at once
+    segs = [{"question_index": i, "answer_text": f"answer {i} " * 5} for i in range(5)]
+    monkeypatch.setattr(eval_main, "_segment_transcript", lambda t, q: segs)
+    monkeypatch.setattr(eval_main, "_evaluate_single_question",
+                        lambda **kw: together.wait() is None or {"overall": int(kw["question"][1])})
+    asyncio.run(eval_main._evaluate(req))
+    assert [p["score"] for p in patched[0]["per_question_data"]] == [0, 1, 2, 3, 4]
+
+
+def test_audio_is_extracted_for_transcription(tmp_path):
+    import subprocess
+    ff = __import__("pytest").importorskip("imageio_ffmpeg").get_ffmpeg_exe()
+    video = tmp_path / "v.webm"
+    subprocess.run([ff, "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=duration=2:size=320x240:rate=10",
+                    "-f", "lavfi", "-i", "sine=duration=2", "-c:v", "libvpx", "-c:a", "libopus", str(video)], check=True)
+    audio = eval_main._extract_audio(str(video))
+    assert audio.endswith(".ogg") and abs(eval_main._video_duration(audio) - 2) < 0.2
+    eval_main.Path(audio).unlink()
+    silent = tmp_path / "no_audio.webm"
+    subprocess.run([ff, "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=duration=1:size=64x64:rate=5",
+                    "-c:v", "libvpx", str(silent)], check=True)
+    assert eval_main._extract_audio(str(silent)) is None   # caller then sends the original file
+
+
+# ── Gemini client ────────────────────────────────────────────────────────────
+def test_gemini_request_has_no_sampling_settings_and_upload_is_deleted(monkeypatch, tmp_path):
+    import pytest
+    from types import SimpleNamespace as NS
+    from common import gemini
+    seen, deleted = {}, []
+    files = NS(upload=lambda file, config: seen.update(mime=config.mime_type) or NS(name="files/1", state="PROCESSING"),
+               get=lambda name: NS(name=name, state="ACTIVE"), delete=lambda name: deleted.append(name))
+    models = NS(generate_content=lambda **kw: seen.update(kw) or NS(text="ok"))
+    monkeypatch.setattr(gemini, "client", NS(files=files, models=models))
+    monkeypatch.setattr(gemini.time, "sleep", lambda s: None)
+    with pytest.raises(ValueError):
+        with gemini.uploaded(tmp_path / "a.ogg") as f:
+            assert f.state == "ACTIVE" and gemini.generate(["p", f], json_mode=True) == "ok"
+            raise ValueError("caller failed")
+    assert deleted == ["files/1"] and seen["mime"] == "audio/ogg" and seen["model"] == gemini.MODEL
+    assert seen["config"].temperature is None and seen["config"].response_mime_type == "application/json"

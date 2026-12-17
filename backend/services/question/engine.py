@@ -13,29 +13,23 @@ NO predefined / hardcoded / template questions exist in this file.
 import os
 import json
 import re
-import httpx
 from pathlib import Path
 from typing import Optional
 from dotenv import dotenv_values
+from common import gemini
 from common.metrics import llm_call
 
 # ── Config ──────────────────────────────────────────────────────────────────────
 backend_dir = Path(__file__).parent.parent.parent
 config = dotenv_values(backend_dir / ".env")
 
-GOOGLE_API_KEY = config.get("GOOGLE_API_KEY") or os.getenv("GOOGLE_API_KEY")
 DEEPSEEK_API_KEY = config.get("DEEPSEEK_API_KEY") or os.getenv("DEEPSEEK_API_KEY")
 TAVILY_API_KEY = config.get("TAVILY_API_KEY") or os.getenv("TAVILY_API_KEY")
 
-print(f"[QuestionEngine] Gemini Key: {bool(GOOGLE_API_KEY)} | DeepSeek Key: {bool(DEEPSEEK_API_KEY)} | Tavily Key: {bool(TAVILY_API_KEY)}")
+print(f"[QuestionEngine] Gemini Key: {bool(gemini.client)} | DeepSeek Key: {bool(DEEPSEEK_API_KEY)} | Tavily Key: {bool(TAVILY_API_KEY)}")
 
 
-# ── Gemini REST (no SDK) ────────────────────────────────────────────────────────
-GEMINI_REST_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
-gemini_available = bool(GOOGLE_API_KEY)
-gemini_model = gemini_available   # for health-check alias
-gemini_client = gemini_available  # for health-check alias
-gemini_model_name = "gemini-2.5-flash"
+gemini_model = gemini.client  # for health-check alias
 
 # ── DeepSeek (fallback — OpenAI-compatible API, 10x cheaper than GPT-4o) ────────
 deepseek_client = None
@@ -171,42 +165,14 @@ def _extract_resume_intelligence(resume_text: str) -> dict:
 RESUME:
 """ + resume_text[:5000]
 
-    # Use lite model for cheap extraction
-    if GOOGLE_API_KEY:
+    if gemini.client:
         try:
-            payload = {
-                "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {
-                    "temperature": 0.2,
-                    "maxOutputTokens": 2000,
-                    "responseMimeType": "application/json",
-                    "thinkingConfig": {"thinkingBudget": 0},
-                },
-            }
-            resp = httpx.post(
-                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite-preview-06-17:generateContent",
-                params={"key": GOOGLE_API_KEY},
-                json=payload,
-                timeout=30.0,
-            )
-            if resp.status_code == 200:
-                raw = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-                parsed = json.loads(raw.strip())
+            with llm_call("gemini", "resume") as call:
+                parsed = json.loads(gemini.generate(prompt, json_mode=True, max_tokens=2000))
+                call.ok = isinstance(parsed, dict)
+            if isinstance(parsed, dict):
                 print(f"[QuestionEngine] Resume intelligence extracted: {len(parsed.get('projects', []))} projects, {len(parsed.get('work_experience', []))} roles")
                 return parsed
-            else:
-                # Fallback to main Gemini model if lite preview isn't available
-                resp2 = httpx.post(
-                    GEMINI_REST_URL,
-                    params={"key": GOOGLE_API_KEY},
-                    json=payload,
-                    timeout=30.0,
-                )
-                if resp2.status_code == 200:
-                    raw = resp2.json()["candidates"][0]["content"]["parts"][0]["text"]
-                    parsed = json.loads(raw.strip())
-                    print(f"[QuestionEngine] Resume intelligence (main model): {len(parsed.get('projects', []))} projects")
-                    return parsed
         except Exception as e:
             print(f"[QuestionEngine] Resume extraction error: {e}")
 
@@ -503,35 +469,16 @@ def _parse_questions_json(raw: str) -> Optional[list[str]]:
 
 
 def _call_gemini(prompt: str, count: int) -> list[str]:
-    """Call Gemini REST API with 1 retry on parse failure."""
-    if not GOOGLE_API_KEY:
+    """Call Gemini with 1 retry on parse failure."""
+    if not gemini.client:
         return []
 
     for attempt in range(2):  # retry once on parse failure
         try:
-            print(f"[QuestionEngine] Gemini REST call (attempt {attempt + 1})...")
-            payload = {
-                "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {
-                    "temperature": 0.8,
-                    "maxOutputTokens": 3000,
-                    "responseMimeType": "application/json",
-                    "thinkingConfig": {"thinkingBudget": 0},
-                },
-            }
+            print(f"[QuestionEngine] Gemini call (attempt {attempt + 1})...")
             with llm_call("gemini", "questions") as call:
-                resp = httpx.post(
-                    GEMINI_REST_URL,
-                    params={"key": GOOGLE_API_KEY},
-                    json=payload,
-                    timeout=60.0,
-                )
-                call.ok = resp.status_code == 200
-            if resp.status_code != 200:
-                print(f"[QuestionEngine] Gemini HTTP {resp.status_code}: {resp.text[:300]}")
-                return []
-
-            raw_text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+                raw_text = gemini.generate(prompt, json_mode=True, max_tokens=3000)
+                call.ok = bool(raw_text)
             questions = _parse_questions_json(raw_text)
             if questions and len(questions) >= count:
                 print(f"[QuestionEngine] Gemini returned {len(questions)} questions")

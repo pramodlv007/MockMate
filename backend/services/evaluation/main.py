@@ -3,34 +3,21 @@ MockMate Evaluation Service — Port 8005
 Multi-stage pipeline: Gemini transcription → per-question eval with resume context →
 deterministic composite scoring → synthesis LLM call for language output.
 """
-import os, json, re, base64, time, httpx
+import asyncio, os, json, re, tempfile, time, httpx
 from pathlib import Path
 from typing import Optional, List
 from fastapi import FastAPI, BackgroundTasks, HTTPException, Request, Depends
 from common.auth import INTERNAL_HEADERS, require_internal
+from common import gemini
 from common.metrics import llm_call
 from . import llm_router, queue
 from pydantic import BaseModel
-from dotenv import dotenv_values
-
-backend_dir = Path(__file__).parent.parent.parent
-config = dotenv_values(backend_dir / ".env")
-
-# --- API Keys -------------------------------------------------------------------
-GOOGLE_API_KEY  = config.get("GOOGLE_API_KEY")  or os.getenv("GOOGLE_API_KEY")
 
 INTERVIEW_SERVICE_URL = os.getenv("INTERVIEW_SERVICE_URL", "http://localhost:8004")
 
-# --- Initialize Gemini 2.5 Flash ------------------------------------------------
-gemini_model = None
-if GOOGLE_API_KEY:
-    try:
-        import google.generativeai as genai
-        genai.configure(api_key=GOOGLE_API_KEY)
-        gemini_model = genai.GenerativeModel("gemini-2.5-flash")
-        print("[EvalService] ✓ Gemini 2.5 Flash initialized")
-    except Exception as e:
-        print(f"[EvalService] Gemini init error: {e}")
+# Overall limit for one evaluation, so a hung provider ends in "error" instead of an endless spinner.
+EVAL_TIMEOUT_S = 840
+GRADE_CONCURRENCY = int(os.getenv("GRADE_CONCURRENCY", "5"))  # questions graded at once
 
 app = FastAPI(title="MockMate Evaluation Service", version="5.0.0")
 
@@ -67,19 +54,15 @@ def _llm(prompt: str, system: str = "", json_mode: bool = False, op: str = "text
     if reason != "disabled":
         print(f"[EvalService] Modal skipped ({reason}) for {op}; using Gemini")
 
-    if gemini_model:
+    if gemini.client:
         try:
-            gen_config = {"temperature": 0.4, "max_output_tokens": 4000}
-            if json_mode:
-                gen_config["response_mime_type"] = "application/json"
             t = time.monotonic()
             with llm_call("gemini", op) as call:
-                response = gemini_model.generate_content(f"{system}\n\n{prompt}" if system else prompt,
-                                                         generation_config=gen_config)
-                call.ok = bool(response.text)
+                text = gemini.generate(prompt, system=system, json_mode=json_mode)
+                call.ok = bool(text)
             llm_router.record("gemini", op, time.monotonic() - t, fallback_reason=reason)
-            if response.text:
-                return response.text
+            if text:
+                return text
         except Exception as e:
             print(f"[EvalService] Gemini LLM error: {e}")
 
@@ -140,22 +123,20 @@ def _transcribe(video_path: str) -> str:
         print(f"[Scribe] Video file not found: {video_path}")
         return ""
 
-    if gemini_model:
+    if gemini.client:
         try:
-            import google.generativeai as genai
             print("[Scribe] Uploading to Gemini for transcription...")
-            with llm_call("gemini", "transcribe") as call:
-                audio_file = genai.upload_file(str(path))
-                response = gemini_model.generate_content([
+            with llm_call("gemini", "transcribe") as call, gemini.uploaded(path) as audio_file:
+                text = gemini.generate([
                     "Transcribe this audio/video recording verbatim. "
                     "Return ONLY the transcript text, nothing else. "
                     "If multiple speakers, prefix with 'Interviewer:' or 'Candidate:'.",
                     audio_file,
-                ])
-                call.ok = bool(response.text)
-            if response.text:
-                print(f"[Scribe] ✓ Gemini transcript: {len(response.text)} chars")
-                return response.text
+                ], max_tokens=16000)
+                call.ok = bool(text)
+            if text:
+                print(f"[Scribe] ✓ Gemini transcript: {len(text)} chars")
+                return text
         except Exception as e:
             print(f"[Scribe] Gemini transcription error: {e}")
 
@@ -171,38 +152,21 @@ def _analyze_frames(video_path: str) -> dict:
     if not path.exists():
         return defaults
 
-    if gemini_model:
+    if gemini.client:
         try:
-            import google.generativeai as genai
-            import time
             print("[Observer] Uploading video to Gemini for body language analysis...")
-            video_file = genai.upload_file(str(path))
-            for _ in range(30):
-                video_file = genai.get_file(video_file.name)
-                if video_file.state.name != "PROCESSING":
-                    break
-                time.sleep(2)
-
-            if video_file.state.name != "FAILED":
-                with llm_call("gemini", "vision") as call:
-                    resp = gemini_model.generate_content(
-                        ["Analyze this mock interview video for body language. "
-                         "Return ONLY valid JSON: "
-                         '{"eye_contact_percent": 0-100, "good_posture_percent": 0-100, '
-                         '"engagement_percent": 0-100, "concerns": ["behavioral observations"], '
-                         '"timeline_notes": "how confidence changed during interview"}',
-                         video_file],
-                        generation_config={"response_mime_type": "application/json", "max_output_tokens": 500},
-                    )
-                    parsed = _parse_json(resp.text)
-                    call.ok = bool(parsed)
-                if parsed:
-                    print(f"[Observer] ✓ Gemini video analysis complete")
-                    try:
-                        genai.delete_file(video_file.name)
-                    except Exception:
-                        pass
-                    return parsed
+            with gemini.uploaded(path) as video_file, llm_call("gemini", "vision") as call:
+                parsed = _parse_json(gemini.generate(
+                    ["Analyze this mock interview video for body language. "
+                     "Return ONLY valid JSON: "
+                     '{"eye_contact_percent": 0-100, "good_posture_percent": 0-100, '
+                     '"engagement_percent": 0-100, "concerns": ["behavioral observations"], '
+                     '"timeline_notes": "how confidence changed during interview"}',
+                     video_file], json_mode=True, max_tokens=1000))
+                call.ok = bool(parsed)
+            if parsed:
+                print("[Observer] ✓ Gemini video analysis complete")
+                return parsed
         except Exception as e:
             print(f"[Observer] Gemini video error: {e}")
 
@@ -210,7 +174,6 @@ def _analyze_frames(video_path: str) -> dict:
     try:
         from moviepy import VideoFileClip
         from PIL import Image
-        import io
 
         clip = VideoFileClip(str(path))
         duration = clip.duration
@@ -221,17 +184,11 @@ def _analyze_frames(video_path: str) -> dict:
         for t in times:
             frame = clip.get_frame(min(t, duration - 0.1))
             img = Image.fromarray(frame).resize((512, 512))
-            buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=80)
             parts.append(img)
         clip.close()
 
-        if gemini_model:
-            resp = gemini_model.generate_content(
-                parts,
-                generation_config={"response_mime_type": "application/json", "max_output_tokens": 500}
-            )
-            parsed = _parse_json(resp.text)
+        if gemini.client:
+            parsed = _parse_json(gemini.generate(parts, json_mode=True, max_tokens=1000))
             if parsed:
                 return parsed
     except Exception as e:
@@ -246,6 +203,22 @@ def _analyze_frames(video_path: str) -> dict:
 FILLER_WORDS = ["um", "uh", "like", "you know", "basically", "literally"]
 _FILLER_RES = {fw: re.compile(r"\b" + r"\s+".join(map(re.escape, fw.split())) + r"\b", re.IGNORECASE)
                for fw in FILLER_WORDS}
+
+
+def _extract_audio(path: str) -> Optional[str]:
+    """Mono speech-quality copy of the recording's audio track, or None (no audio, unreadable file).
+    Transcribing this instead of the video avoids paying for video frames the transcriber doesn't need."""
+    fd, out = tempfile.mkstemp(suffix=".ogg")
+    os.close(fd)
+    try:
+        import subprocess, imageio_ffmpeg
+        subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-nostdin", "-y", "-loglevel", "error", "-i", path,
+                        "-vn", "-ac", "1", "-c:a", "libopus", "-b:a", "32k", out], check=True, timeout=300)
+        return out
+    except Exception as e:
+        print(f"[EvalService] Could not extract audio: {e!r}")
+        Path(out).unlink(missing_ok=True)
+        return None
 
 
 def _video_duration(path: str) -> Optional[float]:
@@ -566,7 +539,7 @@ async def _patch_interview(interview_id: str, body: dict):
 async def _run_evaluation(req: EvaluateRequest):
     """Any failure marks the session "error" so the user isn't left on a spinner forever."""
     try:
-        await _evaluate(req)
+        await asyncio.wait_for(_evaluate(req), timeout=EVAL_TIMEOUT_S)
     except Exception as e:
         print(f"[EvalService] ✗ Evaluation failed for {req.interview_id}: {e!r}")
         try:
@@ -577,20 +550,25 @@ async def _run_evaluation(req: EvaluateRequest):
 
 async def _evaluate(req: EvaluateRequest):
     print(f"\n[EvalService] === Starting evaluation for {req.interview_id} ===")
-    llm_router.begin()  # wakes the self-hosted LLM now so it boots while we transcribe
+    # Every blocking stage runs in a thread: in production this coroutine shares the API's event loop,
+    # and the caller's timeout can only fire while we are awaiting.
+    run = llm_router.start()
+    await asyncio.to_thread(llm_router.probe, run)  # wakes the self-hosted LLM so it boots while we transcribe
 
-    local_path = _ensure_local(req.video_path)  # one S3 download for all stages
+    local_path = await asyncio.to_thread(_ensure_local, req.video_path)  # one S3 download for all stages
+    audio_path = None
     try:
-        # Step 1: Transcribe
-        transcript = _transcribe(local_path)
-
-        # Step 2: Vision analysis
-        vision = _analyze_frames(local_path)
-
-        # Step 3: Speech metrics (no AI)
-        duration = _video_duration(local_path)
+        audio_path = await asyncio.to_thread(_extract_audio, local_path)
+        # Steps 1-3: transcript, body language, real duration
+        transcript, vision, duration = await asyncio.gather(
+            asyncio.to_thread(_transcribe, audio_path or local_path),
+            asyncio.to_thread(_analyze_frames, local_path),
+            asyncio.to_thread(_video_duration, audio_path or local_path),
+        )
         speech = _speech_metrics(transcript, duration)
     finally:
+        if audio_path:
+            Path(audio_path).unlink(missing_ok=True)
         if local_path != req.video_path:
             Path(local_path).unlink(missing_ok=True)
 
@@ -624,36 +602,36 @@ async def _evaluate(req: EvaluateRequest):
         overall_score = 10
     else:
         if not pre_segmented:
-            segments = _segment_transcript(transcript, req.questions)
+            segments = await asyncio.to_thread(_segment_transcript, transcript, req.questions)
             print(f"[EvalService] LLM segmented transcript into {len(segments)} segments")
 
         # Step 5: Per-question evaluation with resume context
-        per_question_evals = []
-        for i, q in enumerate(req.questions):
-            answer_text = ""
-            for seg in segments:
-                if seg.get("question_index") == i:
-                    answer_text = seg.get("answer_text", "")
-                    break
+        slots = asyncio.Semaphore(GRADE_CONCURRENCY)
 
-            print(f"[EvalService] Evaluating Q{i+1}/{len(req.questions)}: {q[:50]}...")
-            evaluation = _evaluate_single_question(
-                question=q, answer=answer_text,
-                jd=req.job_description, company=req.company,
-                resume_text=req.resume_text, skills=req.skills,
-                persona=req.persona, strictness=req.strictness,
-            )
+        async def grade(i: int, q: str) -> dict:
+            answer_text = next((s.get("answer_text", "") for s in segments if s.get("question_index") == i), "")
+            async with slots:
+                print(f"[EvalService] Evaluating Q{i+1}/{len(req.questions)}: {q[:50]}...")
+                evaluation = await asyncio.to_thread(
+                    _evaluate_single_question,
+                    question=q, answer=answer_text,
+                    jd=req.job_description, company=req.company,
+                    resume_text=req.resume_text, skills=req.skills,
+                    persona=req.persona, strictness=req.strictness,
+                )
             evaluation["question"] = q
             evaluation["answer_summary"] = answer_text[:300] if answer_text else ""
-            per_question_evals.append(evaluation)
+            return evaluation
+
+        per_question_evals = list(await asyncio.gather(*(grade(i, q) for i, q in enumerate(req.questions))))
 
         # Step 6: Deterministic composite score
         composite = _compute_composite_score(per_question_evals, speech, vision)
         overall_score = composite["overall_score"]
 
         # Step 7: Language synthesis (NOT scoring)
-        synthesis = _synthesize_final(
-            composite=composite, per_question_evals=per_question_evals,
+        synthesis = await asyncio.to_thread(
+            _synthesize_final, composite=composite, per_question_evals=per_question_evals,
             speech=speech, vision=vision,
             resume_text=req.resume_text, skills=req.skills,
             jd=req.job_description, company=req.company, questions=req.questions,
@@ -674,7 +652,7 @@ async def _evaluate(req: EvaluateRequest):
         }
 
     print(f"[EvalService] Evaluation complete. Score: {overall_score}")
-    feedback["llm_meta"] = llm_router.finish()  # provider, latency, fallback reason per call
+    feedback["llm_meta"] = await asyncio.to_thread(llm_router.finish)  # provider, latency, fallback reason per call
 
     # Build per-question data for DB
     per_question_data = []
@@ -712,7 +690,7 @@ async def _evaluate(req: EvaluateRequest):
 def health():
     return {
         "status": "ok", "service": "evaluation", "version": "5.0.0",
-        "gemini": bool(gemini_model), "self_hosted_llm": llm_router.enabled(),
+        "gemini": bool(gemini.client), "self_hosted_llm": llm_router.enabled(),
     }
 
 

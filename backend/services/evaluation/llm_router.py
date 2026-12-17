@@ -30,6 +30,8 @@ def _cfg(name: str, default: str = "") -> str:
 
 MODAL_LLM_URL = _cfg("MODAL_LLM_URL").rstrip("/")
 INFERENCE_TOKEN = _cfg("INFERENCE_TOKEN")
+# Modal rejects requests without these before starting a container, so strangers can't run up GPU time
+PROXY_HEADERS = {"Modal-Key": _cfg("MODAL_PROXY_KEY"), "Modal-Secret": _cfg("MODAL_PROXY_SECRET")}
 MODAL_MODEL = _cfg("MODAL_LLM_MODEL", "qwen3-8b")
 READY_WAIT_S = float(_cfg("MODAL_READY_WAIT_S", "480"))      # per evaluation; the arq job timeout is 900 s
 # $30/month at the L4 rate ($0.000222/s) is ~4,500 GPU-s/day across both services; keep some margin
@@ -48,6 +50,7 @@ class _Run:
         self.first_modal: Optional[float] = None
         self.last_modal: Optional[float] = None
         self.calls: list = []
+        self.lock = threading.Lock()  # questions are graded from several threads
 
 
 _run: ContextVar[Optional[_Run]] = ContextVar("llm_run", default=None)
@@ -100,15 +103,20 @@ def _add_gpu_seconds(secs: float):
 # ── Readiness ────────────────────────────────────────────────────────────────
 def _healthy(timeout: float) -> bool:
     try:
-        return httpx.get(f"{MODAL_LLM_URL}/health", timeout=timeout).status_code == 200
+        return httpx.get(f"{MODAL_LLM_URL}/health", timeout=timeout, headers=PROXY_HEADERS).status_code == 200
     except httpx.HTTPError:
         return False
 
 
-def begin():
-    """Start of an evaluation: note whether Modal is warm, and if not, make it start booting now."""
+def start() -> _Run:
+    """Start of an evaluation. Call on the evaluation's own task (threads it spawns inherit the run), then probe()."""
     run = _Run(READY_WAIT_S)
     _run.set(run)
+    return run
+
+
+def probe(run: _Run):
+    """Blocking: note whether Modal is warm, and if not, make it start booting now."""
     if not enabled() or gpu_seconds_today() >= DAILY_GPU_SECONDS:
         return
     if _healthy(timeout=3):
@@ -122,9 +130,11 @@ def begin():
 def _wait_ready(run: _Run) -> bool:
     while run.ready_at is None:
         if _healthy(timeout=5):
-            run.ready_at = time.monotonic()
-            if run.was_cold:
-                MODAL_COLD_START.observe(run.ready_at - run.t0)
+            with run.lock:
+                if run.ready_at is None:
+                    run.ready_at = time.monotonic()
+                    if run.was_cold:
+                        MODAL_COLD_START.observe(run.ready_at - run.t0)
             break
         if time.monotonic() >= run.deadline:
             return False
@@ -165,7 +175,7 @@ def modal_chat(prompt: str, system: str, json_mode: bool, op: str, required: tup
     with llm_call("modal", op) as call:
         try:
             r = httpx.post(f"{MODAL_LLM_URL}/v1/chat/completions", json=body, timeout=180,
-                           headers={"Authorization": f"Bearer {INFERENCE_TOKEN}"})
+                           headers={**PROXY_HEADERS, "Authorization": f"Bearer {INFERENCE_TOKEN}"})
             if r.status_code == 200:
                 text = r.json()["choices"][0]["message"]["content"] or None
                 if text is not None and json_mode:
@@ -176,9 +186,9 @@ def modal_chat(prompt: str, system: str, json_mode: bool, op: str, required: tup
         except (httpx.HTTPError, ValueError, KeyError, IndexError) as e:
             reason = f"modal_{type(e).__name__}"
         call.ok = text is not None
-    run.last_modal = time.monotonic()
+    run.last_modal = done = time.monotonic()
     if text is not None:
-        record("modal", op, run.last_modal - t)
+        record("modal", op, done - t)
     return text, (None if text is not None else reason)
 
 

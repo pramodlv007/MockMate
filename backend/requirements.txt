@@ -17,7 +17,7 @@ python-jose[cryptography]
 psycopg2-binary
 
 # AI Integration
-google-generativeai        # Gemini 2.5 Flash — primary LLM + vision + transcription (free)
+google-genai>=3.9,<4         # Gemini: questions, transcription, vision, scoring (common/gemini.py)
 openai                     # Used for DeepSeek fallback via OpenAI-compatible SDK
 tavily-python
 

@@ -3,7 +3,8 @@
   llm      Qwen3-8B behind vLLM's OpenAI-compatible API (/v1/chat/completions), thinking off by default.
   whisper  faster-whisper large-v3-turbo; POST an audio/video file, get segments with word timestamps.
 
-Both require  Authorization: Bearer <INFERENCE_TOKEN>  (from the Modal secret `mockmate-inference`).
+Both require a Modal proxy token (headers Modal-Key / Modal-Secret; create one in Settings > Proxy Auth Tokens)
+and  Authorization: Bearer <INFERENCE_TOKEN>  (from the Modal secret `mockmate-inference`).
 
   modal secret create mockmate-inference INFERENCE_TOKEN=<random>
   MODAL_IMAGE_BUILDER_VERSION=2025.06 modal deploy inference/modal_app.py
@@ -64,7 +65,9 @@ whisper_image = (
     secrets=[secret],
 )
 @modal.concurrent(max_inputs=32)
-@modal.web_server(port=PORT, startup_timeout=15 * MINUTES)
+# proxy auth: Modal turns away requests without a workspace token *before* starting a (billed) container.
+# vLLM's own key only covers /v1, so /health and /metrics would otherwise let anyone wake the GPU.
+@modal.web_server(port=PORT, startup_timeout=15 * MINUTES, requires_proxy_auth=True)
 def llm():
     adapters = [f"{d}={LORA_DIR}/{d}" for d in sorted(os.listdir(LORA_DIR))
                 if os.path.isfile(f"{LORA_DIR}/{d}/adapter_config.json")]
@@ -120,7 +123,7 @@ class Whisper:
                               capture_output=True, text=True).stdout.strip()
         print(f"[whisper] {WHISPER_MODEL} loaded; GPU memory used/total: {used}")
 
-    @modal.fastapi_endpoint(method="POST", docs=False)
+    @modal.fastapi_endpoint(method="POST", docs=False, requires_proxy_auth=True)
     def transcribe(self, request: Request, file: UploadFile):
         if not _authorized(request.headers.get("authorization")):
             raise HTTPException(status_code=401, detail="bad token")

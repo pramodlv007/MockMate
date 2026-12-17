@@ -40,9 +40,10 @@ def health():
 
 
 @app.post("/generate")
-async def generate(request: Request, req: QuestionRequest, _: None = Depends(require_internal)):
+def generate(request: Request, req: QuestionRequest, _: None = Depends(require_internal)):
     """
     Generate tailored interview questions from the combined prompt.
+    Not async: the LLM call blocks, so FastAPI must run this in a worker thread.
     All questions are 100% LLM-generated — no predefined banks or templates.
     Internal only (called by the interview service); LLM spend is capped by the per-user
     daily interview limit there.

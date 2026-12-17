@@ -5,6 +5,7 @@ import json, os, re, time
 from pathlib import Path
 from typing import List, Optional
 from dotenv import load_dotenv
+from common import gemini
 from pydantic import BaseModel
 
 load_dotenv(Path(__file__).parent.parent.parent / ".env")
@@ -67,7 +68,8 @@ Return ONLY JSON: {{"points": [{{"point_id": "...", "covered": true, "evidence_s
 
 
 def call_judge(prompt: str):
-    """Returns (text, prompt_tokens, completion_tokens). Temperature fixed at 0 for every judge."""
+    """Returns (text, prompt_tokens, completion_tokens). Temperature is 0 for self-hosted judges; Gemini 3.5+
+    ignores sampling settings, so the default judge is not deterministic (see common/gemini.py)."""
     from openai import OpenAI
     # Default judge: Gemini via its OpenAI-compatible endpoint (GOOGLE_API_KEY is the app's main key)
     client = OpenAI(
@@ -75,9 +77,9 @@ def call_judge(prompt: str):
         api_key=os.getenv("JUDGE_API_KEY") or os.getenv("GOOGLE_API_KEY") or "none",
     )
     r = client.chat.completions.create(
-        model=os.getenv("JUDGE_MODEL", "gemini-2.5-flash"),
+        model=os.getenv("JUDGE_MODEL") or gemini.MODEL,
         messages=[{"role": "user", "content": prompt}],
-        temperature=0,
+        **({"temperature": 0} if os.getenv("JUDGE_BASE_URL") else {}),
         # thinking models (gemini-2.5-flash) spend hidden reasoning tokens from this budget; at 1500 a hard
         # answer ran out mid-JSON (finish_reason=length) and failed both attempts. The grade itself is ~400.
         max_tokens=8192,

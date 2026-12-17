@@ -122,6 +122,18 @@ def test_daily_interview_cap(client, make_session, monkeypatch):
     assert codes == [200, 200, 429]
 
 
+def test_site_wide_daily_cap(client, monkeypatch):
+    from datetime import datetime, timedelta
+    _capture_post(monkeypatch, code=500)
+    db = interview_main.get_db()
+    used = next(db).query(interview_main.models.InterviewSession).filter(
+        interview_main.models.InterviewSession.created_at >= datetime.utcnow() - timedelta(days=1)).count()
+    monkeypatch.setattr(interview_main, "MAX_INTERVIEWS_PER_DAY_TOTAL", used + 1)
+    body = {"company_name": "Acme", "job_description": "jd", "questions_count": 2}
+    r = [client.post("/", json=body, headers=auth(uuid.uuid4())) for _ in range(2)]   # two different users
+    assert [x.status_code for x in r] == [200, 429] and "daily limit" in r[1].json()["detail"]
+
+
 # ── Deletion ─────────────────────────────────────────────────────────────────
 def test_delete_removes_rows_and_s3_object(client, make_session, monkeypatch):
     alice, bob = uuid.uuid4(), uuid.uuid4()
